@@ -395,9 +395,17 @@ def run_candidate_matcher(
     elif active_mode == "embedding":
         retrieval_scores = dense_scores
     elif active_mode == "hybrid":
-        # Reciprocal Rank Fusion
-        keyword_ranked = sorted(keyword_scores.keys(), key=lambda em: keyword_scores[em], reverse=True)
-        dense_ranked = sorted(dense_scores.keys(), key=lambda em: dense_scores.get(em, 0.0), reverse=True)
+        # Reciprocal Rank Fusion (tie-break equal scores using the complementary signal, not CSV order)
+        keyword_ranked = sorted(
+            keyword_scores.keys(),
+            key=lambda em: (keyword_scores[em], dense_scores.get(em, 0.0)),
+            reverse=True,
+        )
+        dense_ranked = sorted(
+            dense_scores.keys(),
+            key=lambda em: (dense_scores.get(em, 0.0), keyword_scores.get(em, 0.0)),
+            reverse=True,
+        )
         rrf_scores = reciprocal_rank_fusion([keyword_ranked, dense_ranked], k=config.RRF_K)
         retrieval_scores = rrf_scores
 
@@ -408,6 +416,7 @@ def run_candidate_matcher(
     except Exception:
         past_feedback = []
 
+    raw_boosted_scores: dict[str, float] = {}
     boosted_retrieval_scores: dict[str, float] = {}
     personalisation_notes: dict[str, str] = {}
 
@@ -426,21 +435,31 @@ def run_candidate_matcher(
         if p_note:
             personalisation_notes[em] = p_note
 
-        total_score = min(1.0, max(0.0, base_retrieval + exp_boost + loc_boost + nudge))
-        boosted_retrieval_scores[em] = total_score
+        # Keep unclamped score for tie-free ranking above 1.0, and clamp to [0, 1] for API output
+        raw_total = max(0.0, base_retrieval + exp_boost + loc_boost + nudge)
+        raw_boosted_scores[em] = raw_total
+        boosted_retrieval_scores[em] = min(1.0, raw_total)
 
     # Top candidates for retrieval stage
     sorted_by_retrieval = sorted(
         df["email"].tolist(),
-        key=lambda em: boosted_retrieval_scores.get(em, 0.0),
+        key=lambda em: raw_boosted_scores.get(em, 0.0),
         reverse=True,
     )
     retrieved_emails = sorted_by_retrieval[: config.RETRIEVAL_TOP_K]
-    df_retrieved = df[df["email"].isin(retrieved_emails)].copy()
+    email_to_rank = {em: idx for idx, em in enumerate(retrieved_emails)}
+    df_retrieved = (
+        df[df["email"].isin(retrieved_emails)]
+        .assign(_ret_order=lambda d: d["email"].map(email_to_rank))
+        .sort_values("_ret_order")
+        .drop(columns=["_ret_order"])
+        .reset_index(drop=True)
+    )
 
     # ── Step 4: LLM Re-Rank (Top N) ──────────────────────────────────────────
     rerank_emails = retrieved_emails[: config.RERANK_TOP_N]
-    df_to_rerank = [row for _, row in df_retrieved.iterrows() if row["email"] in rerank_emails]
+    rerank_set = set(rerank_emails)
+    df_to_rerank = [row for _, row in df_retrieved.iterrows() if row["email"] in rerank_set]
 
     llm_results = _score_candidates_llm(
         df_to_rerank,
@@ -512,8 +531,24 @@ def run_candidate_matcher(
             "missing_skills": missing,
         })
 
-    # Sort final output by blended score descending
-    final_ranked.sort(key=lambda x: x["score"], reverse=True)
+    # Prevent un-reranked tail candidates (#N+1..#K) from leapfrogging LLM-reranked top-N candidates
+    if rerank_set and final_ranked:
+        reranked_scores = [item["score"] for item in final_ranked if item["email"] in rerank_set]
+        if reranked_scores:
+            tail_cap = max(0, min(reranked_scores) - 1)
+            for item in final_ranked:
+                if item["email"] not in rerank_set and item["score"] > tail_cap:
+                    item["score"] = tail_cap
+
+    # Sort final output: LLM-reranked tier first, then blended score, then unclamped retrieval score
+    final_ranked.sort(
+        key=lambda x: (
+            1 if x["email"] in rerank_set else 0,
+            x["score"],
+            raw_boosted_scores.get(x["email"], 0.0),
+        ),
+        reverse=True,
+    )
     logger.info("Candidate Matcher: ranked %d candidates (mode=%s).", len(final_ranked), active_mode)
 
     return {"ranked_candidates": final_ranked, "errors": errors}

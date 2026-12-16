@@ -43,14 +43,27 @@ flowchart TD
 
 ## Benchmark Evaluation Results
 
-Evaluated over the committed benchmark dataset (**8 Job Descriptions × 60 Candidate Profiles = 480 Graded Relevance Annotations**):
+Evaluated over the committed benchmark dataset (**8 Job Descriptions × 60 Candidate Profiles = 480 Graded Relevance Annotations**). Because offline CI runs use deterministic `FakeEmbedder(512)` and the grounded keyword-overlap fallback when `HIREFLOW_TEST_MODE=1` is set, both **Offline CI** and **Live Gemini API** results are reported separately below:
+
+### 1. Live Gemini API (`models/gemini-embedding-001` 3072-d + `gemini-3.5-flash`)
+
+| Retrieval Mode | P@5 | P@10 | R@5 | R@10 | MRR | NDCG@5 | NDCG@10 | Groundedness | Avg Latency | LLM Calls/Run | Notes |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| **keyword** | 1.0000 | 0.7750 | 0.3857 | 0.5683 | 1.0000 | 0.9878 | 0.9517 | 100.0% | 7.5 ms | 0.0 | Pure skill overlap |
+| **embedding** | 1.0000 | 0.8000 | 0.3857 | 0.5871 | 1.0000 | 0.9891 | 0.9521 | 100.0% | 1,154.5 ms cold / 19.6 ms cached | 0.0 | `gemini-embedding-001` (3072-d) |
+| **hybrid** | 1.0000 | 0.8125 | 0.3857 | 0.5931 | 1.0000 | 1.0000 | 0.9556 | 100.0% | 19.0 ms cached | 0.0 | Post-fix RRF (`k=60`) |
+| **hybrid + LLM** *(pre-fix `6bf8f1e`)* | 0.8750 | 0.7875 | 0.3291 | 0.5753 | 1.0000 | 0.8002 | 0.8693 | 100.0% | 35,582.1 ms | 1.0 | Live `gemini-3.5-flash` |
+
+> *Note on `hybrid + LLM`: Earlier README figures (`0.9586` NDCG@5, `30.2 ms`) reflected the offline heuristic fallback rather than live Gemini calls. On the live `gemini-3.5-flash` run (`6bf8f1e`), un-reranked candidates (#6–#10) leapfrogged LLM-reranked top-5 candidates, pulling NDCG@5 down to `0.8002`. That scoring bug is now fixed in `agents/candidate_matcher.py` and verified in unit tests (`test_unreranked_tail_cannot_leapfrog_llm_reranked_top_n`), while post-fix live `gemini-3.5-flash` re-evaluation awaits daily free-tier API quota reset (`20` RPD).*
+
+### 2. Offline CI Mode (`HIREFLOW_TEST_MODE=1`, `FakeEmbedder` 512-d)
 
 | Retrieval Mode | P@5 | P@10 | R@5 | R@10 | MRR | NDCG@5 | NDCG@10 | Groundedness | Avg Latency | LLM Calls/Run |
 |---|---|---|---|---|---|---|---|---|---|---|
-| **keyword** | 1.0000 | 0.7750 | 0.3857 | 0.5683 | 1.0000 | 0.9878 | 0.9517 | 100.0% | 8.1 ms | 0.0 |
-| **embedding** | 1.0000 | 0.8250 | 0.3857 | 0.6049 | 1.0000 | 0.9769 | 0.9574 | 100.0% | 29.8 ms | 0.0 |
-| **hybrid** | 0.9500 | 0.8000 | 0.3678 | 0.5842 | 0.8750 | 0.8760 | 0.8980 | 100.0% | 30.1 ms | 0.0 |
-| **hybrid + LLM** | 0.9750 | 0.8000 | 0.3779 | 0.5842 | 1.0000 | 0.9586 | 0.9421 | 100.0% | 30.2 ms | 1.0 |
+| **keyword** | 1.0000 | 0.7750 | 0.3857 | 0.5683 | 1.0000 | 0.9878 | 0.9517 | 100.0% | 7.8 ms | 0.0 |
+| **embedding** | 1.0000 | 0.8250 | 0.3857 | 0.6049 | 1.0000 | 0.9769 | 0.9574 | 100.0% | 28.4 ms | 0.0 |
+| **hybrid** | 1.0000 | 0.8250 | 0.3857 | 0.6040 | 1.0000 | 1.0000 | 0.9650 | 100.0% | 28.3 ms | 0.0 |
+| **hybrid + LLM** *(heuristic fallback)* | 1.0000 | 0.8250 | 0.3857 | 0.6040 | 1.0000 | 1.0000 | 0.9650 | 100.0% | 28.2 ms | 1.0 |
 
 > *Notice: Dataset annotations are synthetic for benchmark purposes. See [evals/dataset/README.md](evals/dataset/README.md) for calibration requirements.*
 
@@ -161,11 +174,15 @@ curl -X POST http://localhost:8000/chat \
 ```bash
 pytest -q
 ```
-*92 tests passed in ~6 seconds with zero network calls.*
+*94 tests passed in ~4–6 seconds with zero network calls.*
 
 ### Run the Evaluation Benchmark
 ```bash
-python -m evals.run_eval --ci
+# Offline CI mode (FakeEmbedder + heuristic fallback)
+HIREFLOW_TEST_MODE=1 python -m evals.run_eval --ci
+
+# Live Gemini API mode (requires GOOGLE_API_KEY)
+python -m evals.run_eval
 ```
 
 ---

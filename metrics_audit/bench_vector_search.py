@@ -17,8 +17,8 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from retrieval.embedder import FakeEmbedder, normalize_vectors
-from retrieval.index import CandidateIndex
+from retrieval.embedder import FakeEmbedder, normalize_vectors  # noqa: E402
+from retrieval.index import CandidateIndex  # noqa: E402
 
 
 def percentile(values: list[float], pct: float) -> float:

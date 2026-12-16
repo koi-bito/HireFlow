@@ -23,10 +23,10 @@ sys.path.insert(0, str(ROOT))
 # Ensure offline test flag is NOT set
 os.environ.pop("HIREFLOW_TEST_MODE", None)
 
-from agents.jd_parser import run_jd_parser
-from agents.recruiter_chat import handle_recruiter_chat
-from pipeline.graph import pipeline
-from retrieval.embedder import GeminiEmbedder
+from agents.jd_parser import run_jd_parser  # noqa: E402
+from agents.recruiter_chat import handle_recruiter_chat  # noqa: E402
+from pipeline.graph import pipeline  # noqa: E402
+from retrieval.embedder import GeminiEmbedder  # noqa: E402
 
 
 def bench_embeddings() -> dict:

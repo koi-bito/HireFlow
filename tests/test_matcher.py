@@ -334,3 +334,89 @@ def test_nonexistent_csv_falls_back_to_sample():
         state = _make_state(csv_path="nonexistent/path/to/file.csv")
         result = run_candidate_matcher(state)
         assert "ranked_candidates" in result
+
+
+@patch("agents.candidate_matcher._client")
+def test_unreranked_tail_cannot_leapfrog_llm_reranked_top_n(mock_model):
+    """Un-reranked candidates (#N+1..#K) must never outrank LLM-reranked top-N candidates."""
+    rows = [
+        {
+            "name": f"Cand {i}",
+            "email": f"cand{i}@example.com",
+            "skills": "Python, machine learning, FastAPI" if i < 5 else "Python, machine learning",
+            "years_experience": "6",
+            "location": "Remote",
+            "summary": f"ML engineer {i} building FastAPI services." if i < 5 else f"Software engineer {i} working on scripts.",
+        }
+        for i in range(8)
+    ]
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, newline="") as tmp:
+        writer = csv.DictWriter(tmp, fieldnames=["name", "email", "skills", "years_experience", "location", "summary"])
+        writer.writeheader()
+        writer.writerows(rows)
+        tmp_name = tmp.name
+
+    try:
+        # Simulate LLM giving conservative scores (65..75) to the top 5 while tail #6..#8 have ~90 retrieval score
+        llm_batch = [
+            {"email": f"cand{i}@example.com", "score": 75 - i * 2, "match_reasons": ["Strong fit", "Good", "Solid"], "flag": "partial_match"}
+            for i in range(5)
+        ]
+        mock_resp = MagicMock()
+        mock_resp.text = json.dumps(llm_batch)
+        mock_model.models.generate_content.return_value = mock_resp
+
+        fake_embedder = FakeEmbedder(dimension=32)
+        with patch.object(config, "RETRIEVAL_TOP_K", 8), patch.object(config, "RERANK_TOP_N", 5):
+            result = run_candidate_matcher(_make_state(csv_path=tmp_name), embedder=fake_embedder)
+
+        ranked = result["ranked_candidates"]
+        assert len(ranked) == 8
+        top5_emails = {c["email"] for c in ranked[:5]}
+        expected_reranked = {f"cand{i}@example.com" for i in range(5)}
+        assert top5_emails == expected_reranked
+        scores = [c["score"] for c in ranked]
+        assert scores == sorted(scores, reverse=True)
+    finally:
+        os.unlink(tmp_name)
+
+
+@patch("agents.candidate_matcher._client")
+def test_hybrid_boost_clamping_does_not_leak_csv_order(mock_model):
+    """CSV row 0 irrelevant candidate with location/exp boost must not tie-break ahead of true skill match."""
+    rows = [
+        {
+            "name": "Row Zero Irrelevant",
+            "email": "row0@example.com",
+            "skills": "Go, Rust",
+            "years_experience": "10",
+            "location": "Remote",
+            "summary": "Systems programmer.",
+        },
+        {
+            "name": "Row One Exact Match",
+            "email": "row1@example.com",
+            "skills": "Python, machine learning, FastAPI",
+            "years_experience": "6",
+            "location": "Remote",
+            "summary": "Senior ML engineer with Python and FastAPI.",
+        },
+    ]
+
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False, newline="") as tmp:
+        writer = csv.DictWriter(tmp, fieldnames=["name", "email", "skills", "years_experience", "location", "summary"])
+        writer.writeheader()
+        writer.writerows(rows)
+        tmp_name = tmp.name
+
+    try:
+        mock_model.models.generate_content.side_effect = RuntimeError("skip llm")
+        fake_embedder = FakeEmbedder(dimension=32)
+        with patch.object(config, "RERANK_TOP_N", 0):
+            result = run_candidate_matcher(_make_state(csv_path=tmp_name), embedder=fake_embedder)
+
+        ranked = result["ranked_candidates"]
+        assert ranked[0]["email"] == "row1@example.com"
+    finally:
+        os.unlink(tmp_name)

@@ -15,7 +15,7 @@ import pandas as pd
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from evals.metrics import mean_reciprocal_rank, ndcg_at_k, precision_at_k, recall_at_k
+from evals.metrics import mean_reciprocal_rank, ndcg_at_k, precision_at_k, recall_at_k  # noqa: E402
 
 
 def main():
